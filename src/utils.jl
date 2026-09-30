@@ -303,7 +303,7 @@ data vector from the `samples` vector that is returned by the `read_data_list` f
 """
 function _offset_and_size_to_range(offset::Int, size::Int)
     start = _num_bytes_to_num_samples(offset) + 1 # correct for 0-based indexing
-    stop = start + _num_bytes_to_num_samples(size)
+    stop = start + _num_bytes_to_num_samples(size) - 1
     return start:stop
 end
 

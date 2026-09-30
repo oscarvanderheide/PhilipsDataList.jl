@@ -70,6 +70,11 @@ end
     end
 end
 
+@testset "_offset_and_size_to_range" begin
+    # 2 samples starting at sample 3 (ComplexF32 is 8 bytes)
+    @test PhilipsDataList._offset_and_size_to_range(16, 16) == 3:4
+end
+
 @testset "read_list falls back to CSV for non-integer values" begin
     mktempdir() do dir
         list_path = joinpath(dir, "synthetic.list")

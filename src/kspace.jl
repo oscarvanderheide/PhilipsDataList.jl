@@ -234,21 +234,13 @@ function _fill_kspace!(kspace, samples::Vector{ComplexF32}, attributes::DataFram
     # Validate that num readouts in data is the same as num readouts in attributes
     @assert nrow(attributes) == size(samples, 2)
 
-    # Loop over each row of the attributes DataFrame to extract k-space location of each
-    # readout
-    kx_range = axes(kspace, :kx)
-
     @info "Sorting data into k-space"
 
-    for i in ProgressBar(1:nrow(attributes))
-
-        # Extract current readout from measured samples
-        current_readout = OffsetVector((@view samples[:, i]), kx_range)
-        # Extract k-space location
-        idx = _get_kspace_idx(attributes, i)
-        # Store current readout in k-space
-        kspace[:, idx] .= current_readout
-    end
+    # Copy each readout to its location in k-space. The locations are in the attribute
+    # columns; take those out of the DataFrame once, because reading them row by row from
+    # the DataFrame is slow.
+    location_columns = Tuple(attributes[!, dim] for dim in DIMENSIONS_STD if dim != :kx)
+    _copy_readouts_to_kspace!(parent(kspace), samples, location_columns)
 
     # TODO: Multiply by :sign value
 
@@ -256,12 +248,17 @@ function _fill_kspace!(kspace, samples::Vector{ComplexF32}, attributes::DataFram
 end
 
 """
-    _get_kspace_idx(attributes::DataFrame, i::Int)
+    _copy_readouts_to_kspace!(kspace, samples, location_columns)
 
-Get index in k-space for the `i`-th readout.
+Copy readout `i` (column `i` of `samples`) to `kspace[:, location]`, where `location` holds
+entry `i` of every location column (ky, kz, loca, chan, ...).
 """
-function _get_kspace_idx(attributes::DataFrame, i::Int)
-    CartesianIndex(Tuple(attributes[i, dim] for dim in DIMENSIONS_STD if dim != :kx))
+function _copy_readouts_to_kspace!(kspace, samples, location_columns)
+    for readout in axes(samples, 2)
+        location = CartesianIndex(map(column -> Int(column[readout]), location_columns))
+        copyto!(view(kspace, :, location), view(samples, :, readout))
+    end
+    return nothing
 end
 
 """

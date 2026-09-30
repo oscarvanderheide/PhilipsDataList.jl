@@ -1,5 +1,6 @@
 using Test
 using PhilipsDataList
+using DataFrames: DataFrame
 
 function format_fixture_row(typ, mix, dyn, card, echo, loca, chan, extr1, extr2, ky, kz,
     na, aver, sign, rf, grad, enc, rtop, rr, size, offset)
@@ -35,6 +36,37 @@ function write_fixture_list(path, rows; release="12.1-1")
             end
             write(io, line)
         end
+    end
+end
+
+@testset "read_samples selects listed vectors" begin
+    mktempdir() do dir
+        data_path = joinpath(dir, "synthetic.data")
+        raw = ComplexF32[1 + 2im, 3 + 4im, 5 + 6im, 7 + 8im, 9 + 10im]
+        write(data_path, reinterpret(UInt8, raw))
+
+        # Selected rows may be separated and need not be in file order.
+        attributes = DataFrame(offset = [3, 0] .* sizeof(ComplexF32),
+            size = [2, 2] .* sizeof(ComplexF32))
+        @test read_samples(data_path, attributes) == raw[[4, 5, 1, 2]]
+        @test read_samples(data_path, DataFrame(offset = [16], size = [8])) == raw[3:3]
+        @test isempty(read_samples(data_path, DataFrame(offset = Int[], size = Int[])))
+
+        invalid = DataFrame(offset = [1], size = [8])
+        @test_throws DimensionMismatch read_samples(data_path, invalid)
+    end
+end
+
+@testset "read_list accepts tab separators" begin
+    mktempdir() do dir
+        list_path = joinpath(dir, "synthetic.list")
+        row = format_fixture_row("STD", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 8, 0)
+        write_fixture_list(list_path, [replace(row, ' ' => '\t')]; release="11.1")
+
+        attributes, _ = read_list(list_path)
+        @test attributes.STD.offset == [0]
+        @test attributes.STD.size == [8]
     end
 end
 
@@ -122,6 +154,12 @@ end
 
         write_fixture_list(list_path, rows)
 
+        list_attributes, info = read_list(list_path)
+        @test length(list_attributes.STD.chan) == 20
+        @test list_attributes.STD.chan == repeat(collect(0:3), 5)
+        @test length(list_attributes.NOI.chan) == 1
+        @test !isempty(info)
+
         open(data_path, "w") do io
             write(io, zeros(UInt8, 176))
         end
@@ -134,6 +172,8 @@ end
         @test length(samples_per_type.STD) == 20
 
         @test attributes.STD.chan == repeat(collect(0:3), 5)
+        @test attributes.STD == list_attributes.STD
+        @test attributes.NOI == list_attributes.NOI
 
         repaired_lines = readlines(list_path)
         start_idx = findfirst(contains("START OF DATA VECTOR INDEX"), repaired_lines)

@@ -58,12 +58,9 @@ The attributes are found in the lines that do *not* start with "#" or ".". The a
 are first read in as a `Vector` of `Strings`. Then, the attributes are converted into a
 `DataFrame`.
 
-## Implementation details
-Using DataFrame() to read the attributes into a DataFrame was not successful because it
-required parsing all the values to their appropriate types. Instead, we use CSV.read(),
-which takes care of the parsing for us, but it requires a file-like object. We can use
-IOBuffer to create a file-like object from the attribute lines. The lines need to be cleaned
-up first through.
+CSV.read parses the attributes into their respective column types. Space-delimited rows are
+passed directly to CSV; rows with other whitespace separators use the original normalization
+path.
 """
 function _extract_attributes(list_lines)
 
@@ -82,27 +79,20 @@ function _extract_attributes(list_lines)
     # DataFrame
     attribute_names = _get_attributes_header(list_lines)
 
-    # Remove leading whitespace from each line
-    attributes_lines = lstrip.(attributes_lines, ' ')
-
-    # Replace all remaining whitespace with commas
-    attributes_lines = replace.(attributes_lines, r"\s+" => ",")
-
-    # Join the attributes into a single string
     attributes_str = join(attributes_lines, "\n")
+    csv_options = (; header=attribute_names, normalizenames=true)
 
-    # Create a file-like IOBuffer from the string
-    attributes_io = IOBuffer(attributes_str)
+    # Most LIST files use spaces only. CSV can parse repeated spaces directly, avoiding
+    # one string allocation and a regex replacement for every data-vector row.
+    if !occursin(r"[\t\r\x0b\f]", attributes_str)
+        return CSV.read(IOBuffer(attributes_str), DataFrame;
+            csv_options..., delim=' ', ignorerepeated=true, stripwhitespace=true)
+    end
 
-    # Finally, create the DataFrame
-    attributes_df = CSV.read(
-        attributes_io, # source
-        DataFrame, # destination type
-        header=attribute_names, # column names
-        normalizenames=true # normalize column names (i.e. remove dots and spaces, etc.)
-    )
-
-    return attributes_df
+    # Preserve support for rows containing other whitespace separators.
+    attributes_lines = replace.(lstrip.(attributes_lines, ' '), r"\s+" => ",")
+    return CSV.read(IOBuffer(join(attributes_lines, "\n")), DataFrame;
+        csv_options...)
 end
 
 """
@@ -156,22 +146,17 @@ Split the attributes DataFrame into a NamedTuple of DataFrames for each type.
   with the attributes of that type.
 """
 function _split_attributes_per_type(attributes)
-
-    # Helper function to select rows from `attributes` based on the type
-    _filter_type(type) = filter(row -> row.typ .== type, attributes)
-
-    # Initialize empty dict
-    attributes_per_type = Dict()
-
-    # Create dict entry for each type and fill with corresponding attributes
-    for type in COMPLEX_DATA_VECTOR_TYPES
-        attributes_per_type[Symbol(type)] = _filter_type(type)
+    row_indices = Dict(type => Int[] for type in COMPLEX_DATA_VECTOR_TYPES)
+    for (i, type) in enumerate(attributes.typ)
+        indices = get(row_indices, type, nothing)
+        isnothing(indices) || push!(indices, i)
     end
 
-    # Convert to NamedTuple
-    attributes_per_type = NamedTuple(attributes_per_type)
-
-    return attributes_per_type
+    attributes_per_type = Dict{Symbol,DataFrame}()
+    for type in COMPLEX_DATA_VECTOR_TYPES
+        attributes_per_type[Symbol(type)] = attributes[row_indices[type], :]
+    end
+    return NamedTuple(attributes_per_type)
 end
 
 """

@@ -54,6 +54,55 @@ function read_data_list(path_to_data_or_list::String; remove_empty_fields::Bool=
 end
 
 """
+    read_list(path_to_list_file::String)
+
+Read the LIST index and general scan information without reading the DATA file. Return
+attributes grouped by vector type and the general information lines. For Gyroscan release
+12 and newer, a LIST file with dropped `STD` rows is repaired before it is parsed.
+"""
+function read_list(path_to_list_file::String)
+    attributes, info = _read_list_file(path_to_list_file)
+    return _split_attributes_per_type(attributes), info
+end
+
+"""
+    read_samples(path_to_data_file::String, attributes::DataFrame)
+
+Read only the DATA vectors described by `attributes`, concatenated in LIST row order.
+The attributes can be one type from a previously parsed LIST file, such as `STD` or `NOI`.
+The DATA file is memory mapped while copying those vectors, so unrelated sample types are
+neither read nor allocated.
+"""
+function read_samples(path_to_data_file::String, attributes::DataFrame)
+    bytes_per_sample = sizeof(COMPLEX_ELTYPE)
+    sample_count = sum(attributes.size) ÷ bytes_per_sample
+    samples = Vector{COMPLEX_ELTYPE}(undef, sample_count)
+    isempty(samples) && return samples
+
+    data_bytes = filesize(path_to_data_file)
+    data_bytes % bytes_per_sample == 0 || throw(DimensionMismatch(
+        "DATA file size is not a multiple of a complex sample"))
+
+    open(path_to_data_file, "r") do io
+        raw = Mmap.mmap(io, Vector{COMPLEX_ELTYPE},
+            (data_bytes ÷ bytes_per_sample,))
+        destination = 1
+        for i in eachindex(attributes.size)
+            attributes.offset[i] % bytes_per_sample == 0 || throw(DimensionMismatch(
+                "LIST offset at row $i is not sample aligned"))
+            attributes.size[i] % bytes_per_sample == 0 || throw(DimensionMismatch(
+                "LIST size at row $i is not sample aligned"))
+            source = attributes.offset[i] ÷ bytes_per_sample + 1
+            count = attributes.size[i] ÷ bytes_per_sample
+            copyto!(samples, destination, raw, source, count)
+            destination += count
+        end
+    end
+
+    return samples
+end
+
+"""
     repair_list_file(path_to_list_file::String)
 
 Repair a Philips `.list` file affected by dropped `STD` rows in the data-vector index.

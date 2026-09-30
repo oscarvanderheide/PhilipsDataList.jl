@@ -22,6 +22,17 @@ add PhilipsDataList
 
 This package only really _reads_ the .{data,list} files and it does not _process_ (e.g. sort) the data. 
 
+#### `read_list(path::String)` and `read_samples(path::String, attributes::DataFrame)`
+
+Read the LIST metadata once, then load only the requested DATA vector type. `read_samples`
+uses the LIST offsets, so reading noise samples does not read the standard imaging data.
+
+```julia
+attributes, info = read_list("raw.list")
+noise = read_samples("raw.data", attributes.NOI)
+standard = read_samples("raw.data", attributes.STD)
+```
+
 #### `data_list_to_kspace(path::String)`
 
 - This function reads in the .{data,list} files using `read_data_list` and then it sorts the samples of type `STD` into a k-space. 
@@ -72,5 +83,3 @@ The .list file contains the attributes for each of the complex data vectors and 
 
 ## Todo
 - Store `info` in a `DataFrame` as well.
-- Make a faster version in case all the `STD` samples are contiguous.
-

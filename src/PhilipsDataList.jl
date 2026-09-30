@@ -3,6 +3,7 @@ module PhilipsDataList
 using CSV
 using DataFrames
 using FFTW
+using Mmap
 using NamedDims
 using OffsetArrays
 using ProgressBars
@@ -22,6 +23,8 @@ include("kspace.jl")
 include("utils.jl")
 
 export read_data_list
+export read_list
+export read_samples
 export data_list_to_kspace
 export repair_list_file
 

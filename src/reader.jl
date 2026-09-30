@@ -36,14 +36,16 @@ function read_data_list(path_to_data_or_list::String; remove_empty_fields::Bool=
     # Read in the .list file to get a DataFrame with attributes and general info
     attributes, info = _read_list_file("$path.list")
 
-    # Preallocate arrays for samples of different types and store them in a NamedTuple
-    samples_per_type = _preallocate_samples(attributes)
-
-    # Read in samples from .data file and store them in the pre-allocated arrays
-    _read_and_store_samples_per_type!(samples_per_type, "$path.data", attributes)
-
     # Split the attributes DataFrame into a separate DataFrame for each type
     attributes_per_type = _split_attributes_per_type(attributes)
+
+    # Read the samples of each type from the .data file using the LIST offsets
+    _warn_if_data_not_fully_indexed("$path.data", attributes.offset, attributes.size)
+    samples_per_type = Dict{Symbol,Any}()
+    for (type, attrs) in pairs(attributes_per_type)
+        samples_per_type[type] = read_samples("$path.data", attrs)
+    end
+    samples_per_type = NamedTuple(samples_per_type)
 
     # Remove the fields for which there are no samples if requested
     if remove_empty_fields
@@ -86,19 +88,27 @@ function read_samples(path_to_data_file::String, attributes::DataFrame)
     open(path_to_data_file, "r") do io
         raw = Mmap.mmap(io, Vector{COMPLEX_ELTYPE},
             (data_bytes ÷ bytes_per_sample,))
-        destination = 1
-        for i in eachindex(attributes.size)
-            attributes.offset[i] % bytes_per_sample == 0 || throw(DimensionMismatch(
-                "LIST offset at row $i is not sample aligned"))
-            attributes.size[i] % bytes_per_sample == 0 || throw(DimensionMismatch(
-                "LIST size at row $i is not sample aligned"))
-            source = attributes.offset[i] ÷ bytes_per_sample + 1
-            count = attributes.size[i] ÷ bytes_per_sample
-            copyto!(samples, destination, raw, source, count)
-            destination += count
-        end
+        # Pass the columns through a function barrier: DataFrame column access is not
+        # type-stable, which otherwise allocates on every row.
+        _copy_data_vectors!(samples, raw, attributes.offset, attributes.size)
     end
 
+    return samples
+end
+
+function _copy_data_vectors!(samples, raw, offsets, sizes)
+    bytes_per_sample = sizeof(COMPLEX_ELTYPE)
+    destination = 1
+    for i in eachindex(offsets, sizes)
+        offsets[i] % bytes_per_sample == 0 || throw(DimensionMismatch(
+            "LIST offset at row $i is not sample aligned"))
+        sizes[i] % bytes_per_sample == 0 || throw(DimensionMismatch(
+            "LIST size at row $i is not sample aligned"))
+        source = offsets[i] ÷ bytes_per_sample + 1
+        count = sizes[i] ÷ bytes_per_sample
+        copyto!(samples, destination, raw, source, count)
+        destination += count
+    end
     return samples
 end
 

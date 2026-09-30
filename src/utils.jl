@@ -79,6 +79,11 @@ function _extract_attributes(list_lines)
     # DataFrame
     attribute_names = _get_attributes_header(list_lines)
 
+    # Fast path: LIST rows are a type string followed by integers. Fall back to CSV for
+    # anything that does not fit that layout.
+    attributes_df = _parse_integer_attribute_lines(attributes_lines, attribute_names)
+    isnothing(attributes_df) || return attributes_df
+
     attributes_str = join(attributes_lines, "\n")
     csv_options = (; header=attribute_names, normalizenames=true)
 
@@ -93,6 +98,99 @@ function _extract_attributes(list_lines)
     attributes_lines = replace.(lstrip.(attributes_lines, ' '), r"\s+" => ",")
     return CSV.read(IOBuffer(join(attributes_lines, "\n")), DataFrame;
         csv_options...)
+end
+
+"""
+    _parse_integer_attribute_lines(attributes_lines, attribute_names)
+
+Parse the data vector rows of a .list file into a DataFrame. Each row is the vector type
+(e.g. "STD") followed by integers, separated by whitespace. This is several times faster
+than CSV.read for large .list files.
+
+Returns `nothing` if any row does not look like that, so the caller can fall back to CSV.
+"""
+function _parse_integer_attribute_lines(attributes_lines, attribute_names)
+
+    # Skip empty lines, like CSV.read does
+    rows = filter(line -> !isempty(strip(line)), attributes_lines)
+
+    types = Vector{String}(undef, length(rows))
+    columns = [Vector{Int}(undef, length(rows)) for _ in 2:length(attribute_names)]
+
+    for (row, line) in enumerate(rows)
+        _parse_attribute_line!(types, columns, row, line) || return nothing
+    end
+
+    # Same column names as CSV.read with normalizenames=true (e.g. "n.a." becomes "n_a_")
+    names = [replace(name, r"[^A-Za-z0-9_]" => "_") for name in attribute_names]
+
+    return DataFrame(AbstractVector[types, columns...], names; copycols=false)
+end
+
+# Parse one row of the .list file into `types[row]` and `columns[j][row]`. Returns false if
+# the row does not have the expected layout. This loops over the bytes of the line because
+# split() and parse() are too slow for .list files with around a million rows.
+function _parse_attribute_line!(types, columns, row, line)
+    bytes = codeunits(line)
+
+    # First field: the vector type
+    i = _skip_whitespace(bytes, 1)
+    start = i
+    while i <= length(bytes) && !_is_whitespace(bytes[i])
+        i += 1
+    end
+    i > start || return false
+    types[row] = _type_string(SubString(line, start, i - 1))
+
+    # Remaining fields: integers
+    for column in columns
+        i = _skip_whitespace(bytes, i)
+        value, i = _parse_int(bytes, i)
+        isnothing(value) && return false
+        column[row] = value
+    end
+
+    # There should be nothing left on the line
+    return _skip_whitespace(bytes, i) > length(bytes)
+end
+
+_is_whitespace(byte) = byte == UInt8(' ') || byte == UInt8('\t') || byte == UInt8('\r')
+
+function _skip_whitespace(bytes, i)
+    while i <= length(bytes) && _is_whitespace(bytes[i])
+        i += 1
+    end
+    return i
+end
+
+# Parse the integer starting at bytes[i]. Returns the integer (or `nothing` if there is no
+# valid integer) and the index just after it.
+function _parse_int(bytes, i)
+    negative = i <= length(bytes) && bytes[i] == UInt8('-')
+    if negative
+        i += 1
+    end
+
+    start = i
+    value = 0
+    while i <= length(bytes) && UInt8('0') <= bytes[i] <= UInt8('9')
+        value = 10 * value + (bytes[i] - UInt8('0'))
+        i += 1
+    end
+
+    # Invalid if there were no digits, or if the number is followed by something other
+    # than whitespace (e.g. "1.5" or "12abc")
+    if i == start || (i <= length(bytes) && !_is_whitespace(bytes[i]))
+        return nothing, i
+    end
+
+    return (negative ? -value : value), i
+end
+
+# Reuse the strings in COMPLEX_DATA_VECTOR_TYPES instead of creating a new string per row
+function _type_string(type)
+    i = findfirst(==(type), COMPLEX_DATA_VECTOR_TYPES)
+    return isnothing(i) ? String(type) : COMPLEX_DATA_VECTOR_TYPES[i]
 end
 
 """
@@ -146,17 +244,23 @@ Split the attributes DataFrame into a NamedTuple of DataFrames for each type.
   with the attributes of that type.
 """
 function _split_attributes_per_type(attributes)
-    row_indices = Dict(type => Int[] for type in COMPLEX_DATA_VECTOR_TYPES)
-    for (i, type) in enumerate(attributes.typ)
-        indices = get(row_indices, type, nothing)
-        isnothing(indices) || push!(indices, i)
-    end
+    row_indices = _row_indices_per_type(attributes.typ)
 
     attributes_per_type = Dict{Symbol,DataFrame}()
     for type in COMPLEX_DATA_VECTOR_TYPES
         attributes_per_type[Symbol(type)] = attributes[row_indices[type], :]
     end
     return NamedTuple(attributes_per_type)
+end
+
+# Function barrier: `attributes.typ` is not type-stable when accessed from a DataFrame
+function _row_indices_per_type(types)
+    row_indices = Dict(type => Int[] for type in COMPLEX_DATA_VECTOR_TYPES)
+    for (i, type) in enumerate(types)
+        indices = get(row_indices, type, nothing)
+        isnothing(indices) || push!(indices, i)
+    end
+    return row_indices
 end
 
 """
@@ -174,96 +278,20 @@ function _num_bytes_to_num_samples(bytes::Int)
 end
 
 """
-    total_num_samples(type::Union{Symbol,String}, attributes::DataFrame)
+    _warn_if_data_not_fully_indexed(path_to_datafile::String, offsets, sizes)
 
-Calculate the total number of samples for a given `type` from the `:size` column of the
-`attributes` DataFrame.
+Warn when the data vectors in the LIST file do not end exactly at the end of the .data file.
+Otherwise we might have missed some samples.
 """
-function _total_num_samples(type::Union{Symbol,String}, attributes::DataFrame)
-    # Calculate total number of bytes from the size column of attributes
-    total_bytes = sum(attributes[attributes.typ.==String(type), :size])
-    # Convert bytes to samples
-    _num_bytes_to_num_samples(total_bytes)
-end
-
-"""
-    _preallocate_samples(attributes::DataFrame)
-
-For each of the different types of "complex data vectors", we will store the samples in a
-separate array. We will also "preallocate" the arrays with `sizehint!` to avoid resizing
-them each time we `append!` new samples.
-
-# Returns
-- `samples_per_type::NamedTuple`: A NamedTuple where each field corresponds to a type and
-  contains a preallocated array for the samples of that type.
-"""
-function _preallocate_samples(attributes::DataFrame)
-
-    # Initialize an empty dictionary
-    samples_per_type = Dict{Symbol,Any}()
-
-    # Fill the dictionary with empty arrays for each type
-    for type in COMPLEX_DATA_VECTOR_TYPES
-        samples_per_type[Symbol(type)] = ComplexF32[]
+function _warn_if_data_not_fully_indexed(path_to_datafile::String, offsets, sizes)
+    indexed_bytes = 0
+    for (offset, size) in zip(offsets, sizes)
+        indexed_bytes = max(indexed_bytes, offset + size)
     end
-
-    # Convert the dictionary to a NamedTuple
-    samples_per_type = NamedTuple(samples_per_type)
-
-    # Preallocate the arrays with sizehint!
-    for (type, samples_array) in pairs(samples_per_type)
-        sizehint!(samples_array, _total_num_samples(type, attributes))
+    if indexed_bytes != filesize(path_to_datafile)
+        @warn "Did not reach end of file"
     end
-
-    return samples_per_type
-end
-
-"""
-    _read_and_store_samples_per_type!(
-        samples_per_type::NamedTuple,
-        path_to_datafile::String,
-        attributes::DataFrame)
-
-Reads "complex data vectors" from a .data file and stores them in the corresponding array in
-the NamedTuple.
-
-# Arguments
-- `samples_per_type::NamedTuple`: A NamedTuple where each field corresponds to a type and
-  contains a preallocated array for the samples of that type.
-- `path_to_datafile::String`: The path to the .data file.
-- `attributes::DataFrame`: The DataFrame containing the attributes data.
-
-# Returns
-- This function does not return anything. It modifies the `samples_per_type` NamedTuple
-  in-place.
-"""
-function _read_and_store_samples_per_type!(
-    samples_per_type::NamedTuple,
-    path_to_datafile::String,
-    attributes::DataFrame)
-
-    @info "Reading in .data file"
-
-    open(path_to_datafile, "r") do datafile
-
-        for row in ProgressBar(eachrow(attributes))
-            # Determine size of current "complex data vector" in bytes
-            num_bytes_to_read = row.size
-            # Read in raw bytes (read uses UInt8 by default)
-            raw_bytes = read(datafile, num_bytes_to_read, all=false)
-            # Reinterpret as ComplexF32
-            complex_samples = reinterpret(COMPLEX_ELTYPE, raw_bytes)
-            # Determine type of current "complex data vector"
-            type = Symbol(row.typ)
-            # Append the samples to the array of the corresponding type
-            append!(samples_per_type[type], complex_samples)
-        end
-
-        # Make sure we reached the end of file. Otherwise we might have missed some samples.
-        if !eof(datafile)
-            @warn "Did not reach end of file"
-        end
-    end
+    return nothing
 end
 
 """

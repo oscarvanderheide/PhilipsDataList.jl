@@ -70,6 +70,21 @@ end
     end
 end
 
+@testset "read_list falls back to CSV for non-integer values" begin
+    mktempdir() do dir
+        list_path = joinpath(dir, "synthetic.list")
+        row = format_fixture_row("STD", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 8, 0)
+        # A decimal value can't be handled by the fast parser, so CSV has to take over
+        row = replace(row, r"0$" => "0.5")
+        write_fixture_list(list_path, [row]; release="11.1")
+
+        attributes, _ = read_list(list_path)
+        @test attributes.STD.offset == [0.5]
+        @test attributes.STD.size == [8]
+    end
+end
+
 @testset "repair_list_file skips older releases" begin
     mktempdir() do dir
         list_path = joinpath(dir, "synthetic.list")
